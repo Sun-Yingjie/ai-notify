@@ -1,0 +1,20 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ai-notify-feishu-device"
+version = "1.0.1"
+description = "Send signed Feishu notifications from AI agents and scripts with one bot per device."
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = ["keyring>=25,<27"]
+
+[project.urls]
+Repository = "https://github.com/Sun-Yingjie/ai-notify"
+
+[project.scripts]
+ai-notify = "ai_notify:main"
+
+[tool.setuptools]
+py-modules = ["ai_notify"]
