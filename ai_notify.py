@@ -7,12 +7,16 @@ import hmac
 import json
 import os
 import re
+import socket
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.request
 import warnings
+from contextlib import contextmanager
 from http.client import HTTPException
+from pathlib import Path
 
 SERVICE = "ai-notify.feishu"
 ACCOUNT = "device"
@@ -61,12 +65,83 @@ def credentials():
     return (*validate(data["hook"], data["secret"]), "keyring")
 
 
+def device_path():
+    """Only the public display name is stored here, independently of the vault."""
+    home = Path.home()
+    if sys.platform == "darwin":
+        root = home / "Library/Application Support"
+    elif sys.platform == "win32":
+        root = Path(os.environ.get("LOCALAPPDATA") or home / "AppData/Local")
+    else:
+        root = home / ".config"
+    return root / "ai-notify/device.txt"
+
+
+def validate_device(value):
+    name = value.strip(" ")
+    if (
+        not name
+        or len(name) > 64
+        or not name.isprintable()
+        or any(ch in name for ch in "【】·<>@/\\")
+        or "PRIVATE KEY" in name.upper()
+    ):
+        raise Problem(
+            "请用 --set-device 设置 1 到 64 字符的单行设备名，避免链接和标题分隔符。"
+        )
+    return name
+
+
+def device_name():
+    path = device_path()
+    try:
+        if path.is_symlink():
+            raise Problem("设备名文件不能是符号链接。")
+        with path.open(encoding="utf-8") as stream:
+            value = stream.read(66)
+        if len(value) > 65:
+            raise Problem("设备名文件过长，请用 --set-device 重新设置。")
+        value = value.removesuffix("\n")
+    except FileNotFoundError:
+        # Do not publish a DNS suffix on hosts with fully qualified names.
+        value = socket.gethostname().partition(".")[0]
+    except (OSError, UnicodeError) as exc:
+        raise Problem("设备名读取失败，请检查本机配置。") from exc
+    return validate_device(value)
+
+
+@contextmanager
+def staged_device(value):
+    """Keep the previous label if setting or verifying credentials fails."""
+    name = validate_device(value)
+    path = device_path()
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=path.parent) as tmp:
+        draft = Path(tmp) / path.name
+        draft.write_bytes((name + "\n").encode("utf-8"))
+        draft.chmod(0o600)
+        yield
+        draft.replace(path)
+
+
+def save_device(value):
+    with staged_device(value):
+        pass
+
+
+def guard_credentials(text, hook, secret):
+    if secret in text or hook.rsplit("/", 1)[-1] in text:
+        raise Problem("检测到机器人凭据，请检查设备名与通知内容。")
+
+
 def setup(replace):
     if "AI_NOTIFY_WEBHOOK" in os.environ or "AI_NOTIFY_SECRET" in os.environ:
         raise Problem("环境变量已设置，请先移除它们再配置凭据库。")
     db = vault()
     if db.get_password(SERVICE, ACCOUNT) and not replace:
-        raise Problem("已有设备机器人。要更换时使用 --setup --replace。")
+        raise Problem(
+            "已配置机器人。仅改名用 --set-device，更换凭据用 --setup --replace。"
+        )
     if not sys.stdin.isatty():
         raise Problem("请在本机交互终端录入凭据。")
     # Fail closed if getpass would fall back to an echoing stream.
@@ -76,17 +151,22 @@ def setup(replace):
             getpass.getpass("Webhook（隐藏输入） ").strip(),
             getpass.getpass("签名密钥（隐藏输入） ").strip(),
         )
-    db.set_password(SERVICE, ACCOUNT, json.dumps({"hook": hook, "secret": secret}))
-    if credentials()[:2] != (hook, secret):
-        raise Problem("凭据写入后校验未通过。")
-    print("已存入系统凭据库，未发送消息。")
+    default = device_name()
+    guard_credentials(default, hook, secret)
+    label = input(f"群内可见的设备名（回车使用 {default}） ").strip() or default
+    guard_credentials(label, hook, secret)
+    with staged_device(label):
+        db.set_password(SERVICE, ACCOUNT, json.dumps({"hook": hook, "secret": secret}))
+        if credentials()[:2] != (hook, secret):
+            raise Problem("凭据写入后校验未通过。")
+    print("机器人凭据已存入系统凭据库，设备名已保存，未发送消息。")
 
 
 def render(body, task="", agent="", status="info"):
     body = body.strip().replace("\r\n", "\n")
     if not body or "\x00" in body:
         raise Problem("请输入简短的通知内容。")
-    tags = [LABELS[status], task.strip(), agent.strip()]
+    tags = [LABELS[status], device_name(), agent.strip(), task.strip()]
     if any(len(t) > 64 or not t.isprintable() for t in tags):
         raise Problem("任务与来源请各用不超过 64 个字符的单行文本。")
     text = "【" + " · ".join(filter(None, tags)) + "】" + body
@@ -123,6 +203,7 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
 
 def send(text):
     hook, secret, _ = credentials()
+    guard_credentials(text, hook, secret)
     req = urllib.request.Request(
         hook,
         data=signed_body(text, secret, time.time()),
@@ -163,7 +244,7 @@ def cli(argv):
     p = Parser(
         allow_abbrev=False,
         prog="ai-notify",
-        description="用这台设备的机器人发一条飞书通知。",
+        description="通过共享飞书机器人发送一条带设备名的通知。",
     )
     p.add_argument("text", nargs="?", help="正文，使用 - 从标准输入读取 UTF-8 文本")
     p.add_argument("--task", "-t", default="", help="简短的对话名或任务名")
@@ -174,16 +255,27 @@ def cli(argv):
         "--preview", action="store_true", help="仅预览，不访问凭据或网络"
     )
     modes.add_argument("--check", action="store_true", help="检查本机配置，不发送消息")
-    modes.add_argument("--setup", action="store_true", help="录入本机的设备机器人")
+    modes.add_argument(
+        "--setup", action="store_true", help="录入共享机器人凭据和本机显示名"
+    )
+    modes.add_argument(
+        "--set-device", metavar="NAME", help="仅保存本机显示名，不访问凭据或网络"
+    )
     p.add_argument("--replace", action="store_true", help="配合 --setup 更换本机凭据")
     args = p.parse_args(argv)
     if args.replace and not args.setup:
         raise Problem("更换凭据需配合 --setup。")
-    if args.setup or args.check:
+    if args.setup or args.check or args.set_device is not None:
         if args.text is not None or args.agent or args.task or args.status != "info":
             raise Problem("配置和检查不能附带通知。")
-        if args.check:
-            print("本机凭据已配置（" + credentials()[2] + "），未发送消息。")
+        if args.set_device is not None:
+            save_device(args.set_device)
+            print("设备名已保存，未发送消息。")
+        elif args.check:
+            hook, secret, source = credentials()
+            name = device_name()
+            guard_credentials(name, hook, secret)
+            print(f"本机凭据已配置（{source}），设备名为 {name}，未发送消息。")
         else:
             setup(args.replace)
         return

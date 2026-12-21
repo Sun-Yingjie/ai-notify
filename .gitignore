@@ -12,6 +12,7 @@ dist/
 .env
 .env.*
 *.local
+device.txt
 *.log
 *.pem
 *.key

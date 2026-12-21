@@ -1,4 +1,4 @@
 interface:
   display_name: "飞书通知"
-  short_description: "按需通过设备机器人将任务结果或待处理事项发到飞书通知群"
+  short_description: "通过共享机器人把任务结果发到飞书群，自动标注设备和任务来源"
   default_prompt: "请用 $ai-notify 在这次任务完成后把简短结果发到我的飞书通知群。"

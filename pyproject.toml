@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "ai-notify-feishu-device"
-version = "1.0.1"
-description = "Send signed Feishu notifications from AI agents and scripts with one bot per device."
+version = "1.1.0"
+description = "Send device-labeled notifications from AI agents and scripts through a shared Feishu bot."
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = ["keyring>=25,<27"]

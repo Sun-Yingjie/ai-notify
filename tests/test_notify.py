@@ -7,6 +7,7 @@ import io
 import json
 import os
 import sys
+import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
@@ -22,6 +23,16 @@ SECRET = "offline-only-sign-key"
 
 class Device(unittest.TestCase):
     def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.device = Path(tmp.name) / "config" / "device.txt"
+        path = patch.object(api, "device_path", return_value=self.device)
+        host = patch.object(
+            api.socket, "gethostname", return_value="Laptop.office.invalid"
+        )
+        for mocked in (path, host):
+            mocked.start()
+            self.addCleanup(mocked.stop)
         self.env = patch.dict(os.environ, {}, clear=True)
         self.env.start()
         self.net = patch.object(api.urllib.request, "build_opener")
@@ -60,11 +71,120 @@ class Device(unittest.TestCase):
         self.assertEqual(HOOK, r1.full_url)
         self.assertEqual(r1.full_url, r2.full_url)
         self.assertIn(
-            "【完成 · 任务 A · Codex】", json.loads(r1.data)["content"]["text"]
+            "【完成 · Laptop · Codex · 任务 A】", json.loads(r1.data)["content"]["text"]
         )
         self.assertIn(
-            "【待处理 · 任务 B · AI】", json.loads(r2.data)["content"]["text"]
+            "【待处理 · Laptop · AI · 任务 B】", json.loads(r2.data)["content"]["text"]
         )
+
+    def test_two_devices_same_bot(self):
+        for name in ("工作站", "Test laptop"):
+            with patch.object(
+                api,
+                "device_path",
+                return_value=self.device.parent / name / "device.txt",
+            ):
+                self.assertEqual(self.cli("--set-device", name)[0], 0)
+                self.assertEqual(
+                    self.cli("-s", "done", "-a", "Codex", "-t", "测试", "成功")[0], 0
+                )
+        requests = [call.args[0] for call in self.opener.open.call_args_list]
+        self.assertEqual([req.full_url for req in requests], [HOOK, HOOK])
+        self.assertEqual(
+            [json.loads(req.data)["content"]["text"] for req in requests],
+            [
+                "【完成 · 工作站 · Codex · 测试】成功",
+                "【完成 · Test laptop · Codex · 测试】成功",
+            ],
+        )
+        self.store.set_password.assert_not_called()
+
+    def test_upgrade_existing_credentials_without_configuration(self):
+        self.assertEqual(self.cli("--preview", "正文"), (0, "【通知 · Laptop】正文\n"))
+        self.assertFalse(self.device.exists())
+        self.assertIn("Laptop", self.cli("--check")[1])
+        self.assertEqual(self.cli("正文")[0], 0)
+        request = self.opener.open.call_args.args[0]
+        self.assertEqual(
+            json.loads(request.data)["content"]["text"], "【通知 · Laptop】正文"
+        )
+        self.store.set_password.assert_not_called()
+
+    def test_persistent_label_is_independent_from_vault(self):
+        self.assertEqual(self.cli("--set-device", " 设备 01 ")[0], 0)
+        self.assertEqual(self.device.read_bytes(), "设备 01\n".encode())
+        if os.name == "posix":
+            self.assertEqual(self.device.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(
+            self.cli("--preview", "-a", "AI", "正文")[1],
+            "【通知 · 设备 01 · AI】正文\n",
+        )
+        self.assertEqual(self.cli("--set-device", "New name")[0], 0)
+        self.assertEqual(
+            self.cli("--preview", "-t", "测试", "正文")[1],
+            "【通知 · New name · 测试】正文\n",
+        )
+        self.store.get_password.assert_not_called()
+        self.store.set_password.assert_not_called()
+        self.opener.open.assert_not_called()
+
+    def test_invalid_device_does_not_overwrite_or_send(self):
+        api.save_device("Valid")
+        for label in (
+            "",
+            "  ",
+            "x\ny",
+            "x\t",
+            "x·y",
+            "bad】",
+            "<at>",
+            "x" * 65,
+            HOOK,
+            "x\u202ey",
+        ):
+            self.assertEqual(self.cli("--set-device", label)[0], 2)
+        self.assertEqual(api.device_name(), "Valid")
+        self.store.get_password.assert_not_called()
+        self.opener.open.assert_not_called()
+
+    def test_exclusive_configuration(self):
+        for option in (
+            ["--setup"],
+            ["--check"],
+            ["--replace"],
+            ["--preview"],
+            ["-t", "t"],
+            ["text"],
+        ):
+            self.assertEqual(self.cli("--set-device", "Device", *option)[0], 2)
+        self.assertFalse(self.device.exists())
+        self.store.get_password.assert_not_called()
+        self.opener.open.assert_not_called()
+
+    def test_corrupt_name_fails_closed(self):
+        self.device.parent.mkdir()
+        for data in (b"", b"bad\ninput", b"\xff", b"X" * 70, HOOK.encode()):
+            self.device.write_bytes(data)
+            self.assertEqual(self.cli("正文")[0], 2)
+        self.opener.open.assert_not_called()
+        self.store.get_password.assert_not_called()
+
+    def test_environment_bot_still_uses_device(self):
+        os.environ.update(AI_NOTIFY_WEBHOOK=HOOK, AI_NOTIFY_SECRET=SECRET)
+        self.assertEqual(self.cli("--set-device", "Worker 1")[0], 0)
+        self.assertEqual(self.cli("abc")[0], 0)
+        request = self.opener.open.call_args.args[0]
+        self.assertEqual(
+            json.loads(request.data)["content"]["text"], "【通知 · Worker 1】abc"
+        )
+        self.store.get_password.assert_not_called()
+
+    def test_device_counts_towards_message_limit(self):
+        api.save_device("d" * 64)
+        length = 2000 - len("【通知 · 】") - 64
+        self.assertEqual(self.cli("--preview", "x" * length)[0], 0)
+        self.assertEqual(self.cli("x" * (length + 1))[0], 2)
+        self.opener.open.assert_not_called()
 
     def test_feishu_sign_and_body(self):
         t = 1742213484
@@ -159,9 +279,62 @@ class Device(unittest.TestCase):
         with (
             patch.object(api.sys.stdin, "isatty", return_value=True),
             patch.object(api.getpass, "getpass", side_effect=[HOOK, SECRET]),
+            patch("builtins.input", return_value=""),
         ):
             self.assertEqual(0, self.cli("--setup")[0])
         self.store.set_password.assert_called_once()
+        self.assertEqual(api.device_name(), "Laptop")
+        self.assertEqual(self.device.read_text(encoding="utf-8"), "Laptop\n")
+        self.opener.open.assert_not_called()
+
+    def test_custom_setup_and_rotation(self):
+        self.store.get_password.side_effect = [
+            None,
+            *[json.dumps({"hook": HOOK, "secret": SECRET})] * 3,
+        ]
+        with (
+            patch.object(api.sys.stdin, "isatty", return_value=True),
+            patch.object(api.getpass, "getpass", side_effect=[HOOK, SECRET] * 2),
+            patch("builtins.input", side_effect=["工作站", ""]),
+        ):
+            self.assertEqual(self.cli("--setup")[0], 0)
+            self.assertEqual(self.cli("--setup", "--replace")[0], 0)
+        self.assertEqual(api.device_name(), "工作站")
+        self.assertEqual(self.store.set_password.call_count, 2)
+        self.assertNotIn("工作站", self.store.set_password.call_args.args[2])
+        self.opener.open.assert_not_called()
+
+    def test_setup_rejects_secret_as_device(self):
+        with (
+            patch.object(api.sys.stdin, "isatty", return_value=True),
+            patch.object(api.getpass, "getpass", side_effect=[HOOK, SECRET]),
+            patch("builtins.input", return_value=SECRET),
+        ):
+            self.assertEqual(self.cli("--setup", "--replace")[0], 2)
+        self.assertFalse(self.device.exists())
+        self.store.set_password.assert_not_called()
+        self.opener.open.assert_not_called()
+
+    def test_failed_rotation_keeps_previous_name(self):
+        api.save_device("Old")
+        self.store.set_password.side_effect = RuntimeError(SECRET)
+        with (
+            patch.object(api.sys.stdin, "isatty", return_value=True),
+            patch.object(api.getpass, "getpass", side_effect=[HOOK, SECRET]),
+            patch("builtins.input", return_value="New"),
+        ):
+            self.assertEqual(self.cli("--setup", "--replace")[0], 2)
+        self.assertEqual(api.device_name(), "Old")
+        self.assertEqual(list(self.device.parent.iterdir()), [self.device])
+        self.opener.open.assert_not_called()
+
+    def test_never_forward_shared_credentials(self):
+        for secret in (SECRET, HOOK.rsplit("/", 1)[-1]):
+            api.save_device("Public")
+            self.assertEqual(self.cli("oops " + secret)[0], 2)
+            api.save_device(secret)
+            self.assertEqual(self.cli("正文")[0], 2)
+            self.assertEqual(self.cli("--check")[0], 2)
         self.opener.open.assert_not_called()
 
     def test_no_fallback_to_visible_input(self):
